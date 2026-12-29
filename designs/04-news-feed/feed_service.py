@@ -77,6 +77,7 @@ class FeedService:
         self._lists: dict[str, list[int]] = {}
         self._jobs = Queue("fanout", visibility_timeout=30.0, clock=clock)
         self._chunks_left: dict[int, int] = {}
+        self._recipients: dict[int, list[str]] = {}
         self.timeline_writes = 0  # post ids copied into timelines: the write cost
         self.lists_read = 0  # authors' post lists read while building timelines: the read cost
         self.skipped = 0  # deliveries skipped because the follower has no cached timeline
@@ -84,6 +85,31 @@ class FeedService:
 
     def pulled(self, author: str) -> bool:
         return len(self.followers[author]) > self.pull_above
+
+    def follow(self, user: str, author: str) -> None:
+        authors = self.following[user]
+        followers = self.followers[author]
+        if author in authors:
+            return
+        insort(authors, author)
+        followers.append(user)
+        self._refresh_timelines()
+
+    def unfollow(self, user: str, author: str) -> None:
+        authors = self.following[user]
+        followers = self.followers[author]
+        if author not in authors:
+            return
+        authors.remove(author)
+        followers.remove(user)
+        self._refresh_timelines()
+
+    def _refresh_timelines(self) -> None:
+        for user, timeline in self._lists.items():
+            timeline[:] = self._newest(
+                author for author in self.following[user]
+                if not self.pulled(author)
+            )
 
     def post(self, author: str) -> Post:
         post = Post(next(self._ids), author, self._clock())
@@ -93,17 +119,35 @@ class FeedService:
             return post  # readers fetch it themselves, when they read
         starts = range(0, len(self.followers[author]), self.chunk)
         self._chunks_left[post.id] = len(starts)
+        self._recipients[post.id] = self.followers[author].copy()
         for start in starts:  # chunks, so many workers can share one big fan-out
             self._jobs.send(f"{post.id} {start}")
         return post
+
+    def delete(self, post_id: int) -> None:
+        post = self._by_id.pop(post_id, None)
+        if post is None:
+            return
+        self._posts[post.author].remove(post)
+        self._refresh_timelines()
 
     def run_fanout(self, jobs: int) -> int:
         """Workers handle up to `jobs` chunks, oldest first. Returns how many they handled."""
         done = 0
         while done < jobs and (job := self._jobs.receive()) is not None:
             post_id, start = map(int, job.body.split())
-            post = self._by_id[post_id]
-            for follower in self.followers[post.author][start:start + self.chunk]:
+            post = self._by_id.get(post_id)
+            if post is None:
+                self._jobs.delete(job.receipt)
+                self._chunks_left[post_id] -= 1
+                if self._chunks_left[post_id] == 0:
+                    del self._chunks_left[post_id]
+                    self._recipients.pop(post_id, None)
+                done += 1
+                continue
+            for follower in self._recipients[post_id][start:start + self.chunk]:
+                if self.pulled(post.author) or post.author not in self.following[follower]:
+                    continue
                 timeline = self._lists.get(follower)
                 if timeline is None:
                     # Not active lately, so no cached timeline: skip the write. If they come
@@ -117,6 +161,7 @@ class FeedService:
             self._chunks_left[post_id] -= 1
             if self._chunks_left[post_id] == 0:
                 self.lags[post_id] = self._clock() - post.posted_at
+                self._recipients.pop(post_id, None)
             done += 1
         return done
 

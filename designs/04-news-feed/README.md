@@ -33,13 +33,26 @@ The follow graph, the push or pull choice, the merge and the rebuild are this de
 
 ## The code
 
-All in [feed_service.py](feed_service.py), 148 lines:
+All in [feed_service.py](feed_service.py):
 
 - [Lines 36 to 40](feed_service.py#L36-L40) put the two chapter folders on the import path and import them. If a chapter fixes a bug, this design gets the fix too.
-- [`post`](feed_service.py#L88-L98) appends to the author's list, which is always the only write the post needs. Then, unless the author is pulled, it queues one fan-out job per chunk of 100 followers, so many workers can share one big fan-out.
-- [`run_fanout`](feed_service.py#L100-L121) copies the post into each follower's cached timeline. A follower with no cached timeline is skipped. A post that's already there (because a rebuild or a retried job added it) isn't added twice, which is what makes acking after the writes safe.
-- [`read`](feed_service.py#L126-L137) gets the cached timeline, or rebuilds it from the pushed authors' lists on a miss, then merges in the newest posts of every followed author who is pulled.
+- [`post`](feed_service.py#L114-L125) appends to the author's list, which is always the only write the post needs. Then, unless the author is pulled, it queues one fan-out job per chunk of 100 followers, so many workers can share one big fan-out.
+- [`run_fanout`](feed_service.py#L134-L166) copies the post into each follower's cached timeline. A follower with no cached timeline is skipped. A post that's already there (because a rebuild or a retried job added it) isn't added twice, which is what makes acking after the writes safe.
+- [`read`](feed_service.py#L171-L182) gets the cached timeline, or rebuilds it from the pushed authors' lists on a miss, then merges in the newest posts of every followed author who is pulled.
 - Fan-out writes through a second reference to each cached list ([line 77](feed_service.py#L77)), never through chapter 02's `get`. A delivery isn't a visit: counting it as one would keep every celebrity follower's timeline in the cache forever.
+
+### Updating the feed
+
+Following and unfollowing update both sides of the follow graph and rebuild
+cached timelines. This preserves posts when an author crosses the push/pull
+threshold in either direction.
+
+Deleting a post removes it from the source of truth and rebuilds cached
+timelines. Pending fan-out jobs skip deleted posts and use a snapshot of
+their original recipients, checking the current follow graph before delivery.
+
+Rebuilding cached timelines trades additional work during mutations for
+simplicity. Recipient snapshots require temporary memory until delivery ends.
 
 ## Run it
 
@@ -76,6 +89,16 @@ SIMULATION: 10,000 users in one process; seeded traffic, 1 step = 1 simulated se
 RESULT: the worst lag was 158 s pushing to everyone, 0 s with the hybrid, which made
         10% of push's timeline writes and 49% of pull's list reads.
         All three showed the same timeline to 10,000 of 10,000 users.
+
+FOLLOW, UNFOLLOW AND DELETE
+Before following: Carol sees []
+After following: Carol sees [1]
+Alice switches to pull: True
+While pulled: Bob sees [2, 1]
+Alice switches to push: True
+After switching: Bob sees [2, 1]
+After unfollowing: Carol sees []
+After deletion: Bob sees [2]
 ```
 <!-- demo-output:end -->
 
