@@ -56,6 +56,36 @@ def run(follows: dict[str, set[str]], pull_above: float) -> tuple[FeedService, i
     return feed, reads, queued
 
 
+def demo_mutations() -> None:
+    feed = FeedService(
+        {"alice": set(), "bob": {"alice"}, "carol": set()},
+        pull_above=1, cached_timelines=3, clock=lambda: 0.0,
+    )
+
+    def ids(user: str) -> list[int]:
+        return [post.id for post in feed.read(user)]
+
+    print("\nFOLLOW, UNFOLLOW AND DELETE")
+    first = feed.post("alice")
+    feed.run_fanout(100)
+    print(f"Before following: Carol sees {ids('carol')}")
+
+    feed.follow("carol", "alice")
+    print(f"After following: Carol sees {ids('carol')}")
+    print(f"Alice switches to pull: {feed.pulled('alice')}")
+
+    feed.post("alice")
+    print(f"While pulled: Bob sees {ids('bob')}")
+
+    feed.unfollow("carol", "alice")
+    print(f"Alice switches to push: {not feed.pulled('alice')}")
+    print(f"After switching: Bob sees {ids('bob')}")
+    print(f"After unfollowing: Carol sees {ids('carol')}")
+
+    feed.delete(first.id)
+    print(f"After deletion: Bob sees {ids('bob')}")
+
+
 def main() -> None:
     print("SIMULATION: 10,000 users in one process; seeded traffic, 1 step = 1 simulated second\n")
     follows = follow_graph(random.Random(42))
@@ -106,3 +136,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    demo_mutations()

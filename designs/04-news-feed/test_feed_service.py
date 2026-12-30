@@ -168,5 +168,105 @@ class SettingsTest(unittest.TestCase):
             FeedService({"a": {"ghost"}}, INF, 10, Clock())
 
 
+
+class FeedMutationTests(unittest.TestCase):
+    def setUp(self):
+        self.feed = FeedService(
+            {"alice": set(), "bob": {"alice"}, "carol": set()},
+            pull_above=1,
+            cached_timelines=3,
+            clock=lambda: 0.0,
+            chunk=1,
+        )
+
+    def ids(self, user):
+        return [post.id for post in self.feed.read(user)]
+
+    def test_follow_shows_existing_posts(self):
+        post = self.feed.post("alice")
+        self.assertEqual(self.ids("carol"), [])
+        self.feed.follow("carol", "alice")
+        self.assertEqual(self.ids("carol"), [post.id])
+
+    def test_unfollow_removes_cached_posts(self):
+        post = self.feed.post("alice")
+        self.assertEqual(self.ids("bob"), [post.id])
+        self.feed.unfollow("bob", "alice")
+        self.assertEqual(self.ids("bob"), [])
+        self.feed.run_fanout(100)
+        self.assertEqual(self.ids("bob"), [])
+
+    def test_delete_cached_post(self):
+        post = self.feed.post("alice")
+        self.assertEqual(self.ids("bob"), [post.id])
+        self.feed.delete(post.id)
+        self.assertEqual(self.ids("bob"), [])
+
+    def test_delete_before_fanout(self):
+        self.ids("bob")
+        post = self.feed.post("alice")
+        self.feed.delete(post.id)
+        self.feed.run_fanout(100)
+        self.assertEqual(self.ids("bob"), [])
+        self.assertEqual(self.feed.pending_jobs(), 0)
+
+    def test_threshold_transitions(self):
+        first = self.feed.post("alice")
+        self.feed.follow("carol", "alice")
+        self.assertTrue(self.feed.pulled("alice"))
+
+        second = self.feed.post("alice")
+        self.assertEqual(self.ids("bob"), [second.id, first.id])
+
+        self.feed.unfollow("carol", "alice")
+        self.assertFalse(self.feed.pulled("alice"))
+        self.feed.run_fanout(100)
+        self.assertEqual(self.ids("bob"), [second.id, first.id])
+
+    def test_delete_pulled_post(self):
+        self.feed.follow("carol", "alice")
+        post = self.feed.post("alice")
+        self.assertEqual(self.ids("bob"), [post.id])
+        self.feed.delete(post.id)
+        self.assertEqual(self.ids("bob"), [])
+        self.assertEqual(self.ids("carol"), [])
+
+    def test_follower_changes_during_fanout(self):
+        self.feed.pull_above = float("inf")
+        self.feed.follow("carol", "alice")
+        self.ids("bob")
+        self.ids("carol")
+        post = self.feed.post("alice")
+
+        self.feed.run_fanout(1)
+        self.feed.unfollow("bob", "alice")
+        self.feed.run_fanout(100)
+
+        self.assertEqual(self.ids("bob"), [])
+        self.assertEqual(self.ids("carol"), [post.id])
+        self.assertEqual(self.feed.pending_jobs(), 0)
+
+    def test_cached_timeline_crosses_threshold(self):
+        self.ids("bob")
+        first = self.feed.post("alice")
+        self.feed.run_fanout(100)
+        self.feed.follow("carol", "alice")
+        second = self.feed.post("alice")
+        self.assertEqual(self.ids("bob"), [second.id, first.id])
+
+        self.feed.unfollow("carol", "alice")
+        self.assertEqual(self.ids("bob"), [second.id, first.id])
+
+    def test_repeated_mutations(self):
+        self.feed.follow("bob", "alice")
+        self.assertEqual(self.feed.followers["alice"], ["bob"])
+        self.feed.unfollow("bob", "alice")
+        self.feed.unfollow("bob", "alice")
+        self.assertEqual(self.feed.followers["alice"], [])
+
+        post = self.feed.post("alice")
+        self.feed.delete(post.id)
+        self.feed.delete(post.id)
+
 if __name__ == "__main__":
     unittest.main()
